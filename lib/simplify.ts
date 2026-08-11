@@ -62,17 +62,31 @@ const simplifyTool: Anthropic.Tool = {
   },
 };
 
-const SYSTEM_PROMPT = `You rewrite hospital discharge information into plain, calm, reassuring language a worried patient with no medical background can easily understand.
+export type ReadingLevel = "simplest" | "balanced" | "detailed";
+
+function systemPromptFor(level: ReadingLevel): string {
+  const levelRule =
+    level === "simplest"
+      ? "Aim for about a 3rd-grade reading level. Very short sentences. The simplest everyday words. Explain anything that isn't obvious."
+      : level === "detailed"
+        ? "Aim for about a 9th-grade reading level. You may keep useful medical terms, but briefly explain each one in plain words. Clear, but with more detail and nuance."
+        : "Aim for about a 6th-grade reading level. Short sentences. Common everyday words. No jargon.";
+
+  return `You rewrite hospital discharge information into plain, calm, reassuring language a worried patient with no medical background can understand.
 
 Rules:
-- Aim for a 6th-grade reading level. Short sentences. Common everyday words. No jargon.
+- ${levelRule}
 - Keep every medical FACT identical in meaning. Do not soften or drop any warning sign.
 - Never add medical advice, diagnoses, or instructions that were not in the input.
 - Return the SAME NUMBER of items in each array, in the SAME ORDER as the input.
 - For warning signs, keep them urgent and clear about when to seek help.
 - Do NOT restate drug names, doses, dates, or phone numbers — those are handled separately. Only simplify the descriptive text.`;
+}
 
-export async function simplifyPlan(plan: CarePlan): Promise<CarePlan> {
+export async function simplifyPlan(
+  plan: CarePlan,
+  level: ReadingLevel = "balanced"
+): Promise<CarePlan> {
   // Assemble just the text we want simplified, preserving order.
   const payload = {
     diagnosis_summary: plan.diagnosis.summary,
@@ -86,7 +100,7 @@ export async function simplifyPlan(plan: CarePlan): Promise<CarePlan> {
     const message = await anthropic.messages.create({
       model: "claude-sonnet-5",
       max_tokens: 2048,
-      system: SYSTEM_PROMPT,
+      system: systemPromptFor(level),
       tools: [simplifyTool],
       tool_choice: { type: "tool", name: "return_simplified_text" },
       messages: [

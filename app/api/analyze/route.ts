@@ -201,7 +201,7 @@ export async function POST(req: NextRequest) {
       },
     };
 
-    return NextResponse.json({ source, stub: false, ...result });
+    return NextResponse.json({ source, stub: false, originalPlan: groundedPlan ,  ...result });
   } catch (err) {
     // Surface the useful part of Anthropic API errors in your server logs.
     if (err instanceof Anthropic.APIError) {

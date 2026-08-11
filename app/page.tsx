@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import MedicationTimeline from "./components/MedicationTimeline";
 
 /* ---------- types ---------- */
 
@@ -26,7 +27,63 @@ type CarePlan = {
   reading_level: { original_grade: number | null; simplified_grade: number | null };
 };
 
+type SafetyFlag = {
+  field: string;
+  english: string;
+  backTranslated: string;
+  note: string;
+};
+
+type TranslationResponse = {
+  plan: CarePlan;
+  safetyFlags: SafetyFlag[];
+  language: string;
+};
+
 type ApiError = { error: string };
+
+type TravelerCard = {
+  language: string;
+  labels: {
+    title: string;
+    condition: string;
+    medications: string;
+    allergies: string;
+    emergency: string;
+    disclaimer: string;
+  };
+  conditionLine: string;
+  medications: Array<{ genericName: string; dose: string; frequency: string }>;
+  emergencyPhrases: string[];
+  allergiesNote: string;
+};
+
+// Languages offered for the full plan translation (kept shorter — each is a
+// heavier operation with a safety round-trip).
+const LANGUAGES = ["English", "Spanish", "Hindi"] as const;
+
+// Destination languages for the compact Traveler Card (can be broad — it's a
+// small, fast localization). Grouped for a usable dropdown.
+const TRAVEL_LANGUAGES = [
+  "Spanish",
+  "French",
+  "German",
+  "Italian",
+  "Portuguese",
+  "Mandarin Chinese",
+  "Japanese",
+  "Korean",
+  "Hindi",
+  "Arabic",
+  "Russian",
+  "Turkish",
+  "Thai",
+  "Vietnamese",
+  "Indonesian",
+  "Dutch",
+  "Greek",
+  "Polish",
+];
 
 /* ---------- calendar (.ics) export ---------- */
 
@@ -169,6 +226,57 @@ function ReadingLevelMeter({ original, simplified }: { original: number; simplif
   );
 }
 
+/* ---------- read aloud (browser speech synthesis) ---------- */
+
+const TTS_LANG: Record<string, string> = {
+  English: "en-US",
+  Spanish: "es-ES",
+  Hindi: "hi-IN",
+};
+
+function ReadAloud({ text, language }: { text: string; language: string }) {
+  const [speaking, setSpeaking] = useState(false);
+
+  // Hide entirely if the browser has no speech synthesis.
+  const supported =
+    typeof window !== "undefined" && typeof window.speechSynthesis !== "undefined";
+  if (!supported) return null;
+
+  function toggle() {
+    if (speaking) {
+      window.speechSynthesis.cancel();
+      setSpeaking(false);
+      return;
+    }
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = TTS_LANG[language] ?? "en-US";
+    u.rate = 0.95;
+    u.onend = () => setSpeaking(false);
+    u.onerror = () => setSpeaking(false);
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(u);
+    setSpeaking(true);
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={toggle}
+      className="inline-flex items-center gap-1.5 rounded-lg border border-[#D2DEDC] bg-white px-3 py-1.5 text-xs font-medium text-[#16302E] hover:bg-[#EEF3F2]"
+    >
+      {speaking ? (
+        <>
+          <span className="h-2 w-2 rounded-sm bg-[#B91C1C]" aria-hidden /> Stop
+        </>
+      ) : (
+        <>
+          <span aria-hidden>▸</span> Read aloud
+        </>
+      )}
+    </button>
+  );
+}
+
 /* ---------- main page ---------- */
 
 export default function Home() {
@@ -179,6 +287,15 @@ export default function Home() {
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState<Set<number>>(new Set());
   const [calMenu, setCalMenu] = useState<number | null>(null);
+  const [lang, setLang] = useState<string>("English");
+  const [translating, setTranslating] = useState(false);
+  const [translated, setTranslated] = useState<TranslationResponse | null>(null);
+  const [travelLang, setTravelLang] = useState<string>("Mandarin Chinese");
+  const [travelLoading, setTravelLoading] = useState(false);
+  const [card, setCard] = useState<TravelerCard | null>(null);
+  const [originalPlan, setOriginalPlan] = useState<CarePlan | null>(null);
+  const [level, setLevel] = useState<"simplest" | "balanced" | "detailed">("balanced");
+  const [leveling, setLeveling] = useState(false);
 
   const canSubmit = (file !== null || text.trim().length > 0) && !loading;
 
@@ -198,10 +315,40 @@ export default function Home() {
         return;
       }
       setPlan(data as CarePlan);
+      // Keep the pre-simplified grounded plan so we can re-write at other levels.
+      if (data.originalPlan) setOriginalPlan(data.originalPlan as CarePlan);
+      setLevel("balanced");
     } catch {
       setError("Could not reach the server. Check your connection and try again.");
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function changeLevel(next: "simplest" | "balanced" | "detailed") {
+    if (next === level || !originalPlan) return;
+    setError(null);
+    setLevel(next);
+    setLeveling(true);
+    // Reading level applies to the English plan; drop any active translation.
+    setTranslated(null);
+    setLang("English");
+    try {
+      const res = await fetch("/api/resimplify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan: originalPlan, level: next }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError((data as ApiError).error ?? "Could not adjust the reading level.");
+        return;
+      }
+      setPlan(data as CarePlan);
+    } catch {
+      setError("Could not adjust the reading level right now.");
+    } finally {
+      setLeveling(false);
     }
   }
 
@@ -212,6 +359,68 @@ export default function Home() {
     setError(null);
     setDone(new Set());
     setCalMenu(null);
+    setLang("English");
+    setTranslated(null);
+    setCard(null);
+    setOriginalPlan(null);
+    setLevel("balanced");
+  }
+
+  async function generateTravelerCard() {
+    setError(null);
+    setTravelLoading(true);
+    setCard(null);
+    try {
+      const res = await fetch("/api/traveler-card", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan, language: travelLang }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError((data as ApiError).error ?? "Could not build the card. Try again.");
+        return;
+      }
+      setCard(data as TravelerCard);
+    } catch {
+      setError("Could not build the card right now. Check your connection.");
+    } finally {
+      setTravelLoading(false);
+    }
+  }
+
+  async function selectLanguage(target: string) {
+    setError(null);
+    if (target === "English") {
+      setLang("English");
+      return;
+    }
+    // Reuse an existing translation if we already have it for this language.
+    if (translated?.language === target) {
+      setLang(target);
+      return;
+    }
+    setLang(target);
+    setTranslating(true);
+    try {
+      const res = await fetch("/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan, language: target }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError((data as ApiError).error ?? "Could not translate. Try again.");
+        setLang("English");
+        return;
+      }
+      setTranslated(data as TranslationResponse);
+    } catch {
+      setError("Could not translate right now. Check your connection.");
+      setLang("English");
+    } finally {
+      setTranslating(false);
+    }
   }
 
   function toggleDone(i: number) {
@@ -298,21 +507,143 @@ export default function Home() {
   const rl = plan.reading_level;
   const showMeter = rl.original_grade != null && rl.simplified_grade != null;
 
+  // Which plan to render: the translation if a non-English language is active,
+  // otherwise the original English plan.
+  const view = lang !== "English" && translated ? translated.plan : plan;
+  const safetyFlags = lang !== "English" && translated ? translated.safetyFlags : [];
+
+  // Plain narration text for read-aloud, built from the visible plan.
+  const readText = [
+    view.diagnosis.summary,
+    view.medications.length
+      ? "Your medicines. " +
+        view.medications
+          .map((m) => `${m.name}, ${m.dose}, ${m.frequency}. ${m.purpose}`)
+          .join(" ")
+      : "",
+    view.warning_signs.length ? "Get help right away if: " + view.warning_signs.join(" ") : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
     <main className="min-h-screen bg-[#F5F7F7] text-[#16302E]">
       <div className="mx-auto max-w-xl px-6 py-10">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between print:hidden">
           <Eyebrow>Your care plan</Eyebrow>
-          <button
-            type="button"
-            onClick={reset}
-            className="rounded-lg border border-[#E2E8E7] bg-white px-3 py-1.5 text-xs font-medium text-[#16302E] hover:bg-[#EEF3F2]"
-          >
-            Decode another
-          </button>
+          <div className="flex items-center gap-2">
+            <ReadAloud text={readText} language={lang} />
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#D2DEDC] bg-white px-3 py-1.5 text-xs font-medium text-[#16302E] hover:bg-[#EEF3F2]"
+            >
+              <span aria-hidden>⎙</span> Print / Save PDF
+            </button>
+            <button
+              type="button"
+              onClick={reset}
+              className="rounded-lg border border-[#E2E8E7] bg-white px-3 py-1.5 text-xs font-medium text-[#16302E] hover:bg-[#EEF3F2]"
+            >
+              Decode another
+            </button>
+          </div>
         </div>
 
+        {/* reading level */}
+        <div className="mt-4 flex flex-wrap items-center gap-2 print:hidden">
+          <span className="text-xs font-medium text-[#5B6B6A]">Detail level:</span>
+          {(["simplest", "balanced", "detailed"] as const).map((lv) => {
+            const labels = { simplest: "Simplest", balanced: "Balanced", detailed: "More detail" };
+            const active = level === lv;
+            return (
+              <button
+                key={lv}
+                type="button"
+                disabled={leveling || !originalPlan}
+                onClick={() => changeLevel(lv)}
+                className={`rounded-full px-3 py-1 text-xs font-medium transition disabled:opacity-50 ${
+                  active
+                    ? "bg-[#16302E] text-white"
+                    : "border border-[#D2DEDC] bg-white text-[#16302E] hover:bg-[#EEF3F2]"
+                }`}
+              >
+                {labels[lv]}
+              </button>
+            );
+          })}
+          {leveling && <span className="text-xs text-[#5B6B6A]">Rewriting…</span>}
+        </div>
+
+        {/* language selector */}
+        <div className="mt-3 flex flex-wrap items-center gap-2 print:hidden">
+          <span className="text-xs font-medium text-[#5B6B6A]">Read in:</span>
+          {LANGUAGES.map((l) => {
+            const active = lang === l;
+            return (
+              <button
+                key={l}
+                type="button"
+                disabled={translating}
+                onClick={() => selectLanguage(l)}
+                className={`rounded-full px-3 py-1 text-xs font-medium transition disabled:opacity-50 ${
+                  active
+                    ? "bg-[#0F766E] text-white"
+                    : "border border-[#D2DEDC] bg-white text-[#16302E] hover:bg-[#EEF3F2]"
+                }`}
+              >
+                {l}
+              </button>
+            );
+          })}
+          {translating && (
+            <span className="text-xs text-[#5B6B6A]">Translating…</span>
+          )}
+        </div>
+
+        {error && (
+          <p className="mt-3 rounded-lg border border-[#F1C4C4] bg-[#FCECEC] p-3 text-sm text-[#B91C1C]">
+            {error}
+          </p>
+        )}
+
         <div className="mt-5 space-y-5">
+          {/* back-translation safety check result */}
+          {lang !== "English" && translated && (
+            <section
+              className={`rounded-xl border p-4 ${
+                safetyFlags.length > 0
+                  ? "border-[#F0DFC4] bg-[#FDF8F0]"
+                  : "border-[#CDE7D6] bg-[#EEF7F1]"
+              }`}
+            >
+              {safetyFlags.length > 0 ? (
+                <>
+                  <p className="text-sm font-semibold text-[#8A5A12]">
+                    Translation safety check: {safetyFlags.length} item
+                    {safetyFlags.length > 1 ? "s" : ""} to double-check
+                  </p>
+                  <p className="mt-1 text-xs text-[#5B6B6A]">
+                    We translated this back to English and compared it. These may have shifted in
+                    meaning — confirm with your provider:
+                  </p>
+                  <ul className="mt-2 space-y-2">
+                    {safetyFlags.map((flag, i) => (
+                      <li key={i} className="rounded-lg bg-white/70 p-2 text-xs">
+                        <span className="font-medium text-[#8A5A12]">{flag.field}: </span>
+                        <span className="text-[#5B6B6A]">{flag.note}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              ) : (
+                <p className="text-sm font-medium text-[#15803D]">
+                  ✓ Translation safety check passed — no change in medical meaning found.
+                </p>
+              )}
+            </section>
+          )}
+
           {showMeter && (
             <ReadingLevelMeter
               original={rl.original_grade as number}
@@ -320,14 +651,103 @@ export default function Home() {
             />
           )}
 
+          {/* Traveler Emergency Card */}
+          <section className="rounded-2xl border border-[#CBD9E6] bg-[#F4F8FC] p-6 print:hidden">
+            <Eyebrow>Traveling abroad?</Eyebrow>
+            <p className="mt-2 text-sm text-[#5B6B6A]">
+              Make a card to show a pharmacist or doctor in another country — your condition and
+              medicines (with generic names) in the local language.
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <select
+                value={travelLang}
+                onChange={(e) => setTravelLang(e.target.value)}
+                className="rounded-lg border border-[#CBD9E6] bg-white px-3 py-2 text-sm outline-none focus:border-[#2563A6]"
+              >
+                {TRAVEL_LANGUAGES.map((l) => (
+                  <option key={l} value={l}>
+                    {l}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={travelLoading}
+                onClick={generateTravelerCard}
+                className="rounded-lg bg-[#2563A6] px-4 py-2 text-sm font-medium text-white hover:bg-[#1E4E85] disabled:opacity-50"
+              >
+                {travelLoading ? "Building card…" : "Make travel card"}
+              </button>
+            </div>
+
+            {card && (
+              <div className="mt-4 rounded-xl border-2 border-[#2563A6] bg-white p-5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-base font-semibold text-[#1E4E85]">{card.labels.title}</h3>
+                  <span className="text-xs font-medium text-[#5B6B6A]">{card.language}</span>
+                </div>
+
+                <div className="mt-3">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-[#5B6B6A]">
+                    {card.labels.condition}
+                  </p>
+                  <p className="mt-0.5 text-[15px]">{card.conditionLine}</p>
+                </div>
+
+                {card.medications.length > 0 && (
+                  <div className="mt-3">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[#5B6B6A]">
+                      {card.labels.medications}
+                    </p>
+                    <ul className="mt-1 space-y-1">
+                      {card.medications.map((m, i) => (
+                        <li key={i} className="text-[15px]">
+                          <span className="font-medium">{m.genericName}</span>
+                          {m.dose ? ` — ${m.dose}` : ""}
+                          {m.frequency ? ` · ${m.frequency}` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <div className="mt-3">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-[#5B6B6A]">
+                    {card.labels.allergies}
+                  </p>
+                  <p className="mt-0.5 text-[15px]">{card.allergiesNote}</p>
+                </div>
+
+                {card.emergencyPhrases.length > 0 && (
+                  <div className="mt-3">
+                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[#5B6B6A]">
+                      {card.labels.emergency}
+                    </p>
+                    <ul className="mt-1 space-y-1">
+                      {card.emergencyPhrases.map((p, i) => (
+                        <li key={i} className="text-[15px]">
+                          {p}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                <p className="mt-4 border-t border-[#E2E8E7] pt-3 text-xs text-[#9AA8A7]">
+                  {card.labels.disclaimer}
+                </p>
+              </div>
+            )}
+          </section>
+
           {/* diagnosis */}
           <section className="rounded-2xl border border-[#E2E8E7] bg-white p-6">
             <Eyebrow>What&rsquo;s going on</Eyebrow>
-            <p className="mt-2 text-[15px] leading-relaxed">{plan.diagnosis.summary}</p>
+            <p className="mt-2 text-[15px] leading-relaxed">{view.diagnosis.summary}</p>
           </section>
 
           {/* WARNING SIGNS — loudest block, placed high for safety */}
-          {plan.warning_signs.length > 0 && (
+          {view.warning_signs.length > 0 && (
             <section className="rounded-2xl border-2 border-[#F0B4B4] bg-[#FDF0F0] p-6">
               <div className="flex items-center gap-2">
                 <span
@@ -341,7 +761,7 @@ export default function Home() {
                 </h2>
               </div>
               <ul className="mt-3 space-y-2">
-                {plan.warning_signs.map((w, i) => (
+                {view.warning_signs.map((w, i) => (
                   <li key={i} className="flex gap-2 text-[15px] leading-relaxed text-[#7F1D1D]">
                     <span aria-hidden className="mt-1 text-[#B91C1C]">
                       &#9656;
@@ -356,13 +776,13 @@ export default function Home() {
           {/* medications */}
           <section className="rounded-2xl border border-[#E2E8E7] bg-white p-6">
             <Eyebrow>Your medicines</Eyebrow>
-            {plan.medications.length === 0 ? (
+            {view.medications.length === 0 ? (
               <p className="mt-2 text-sm text-[#5B6B6A]">
                 No medicines were listed on this document.
               </p>
             ) : (
               <div className="mt-3 space-y-3">
-                {plan.medications.map((m, i) => (
+                {view.medications.map((m, i) => (
                   <div key={i} className="rounded-xl border border-[#E2E8E7] p-4">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-[15px] font-semibold">{m.name}</span>
@@ -393,12 +813,15 @@ export default function Home() {
             )}
           </section>
 
+          {/* interactive medication timeline */}
+          <MedicationTimeline medications={view.medications} />
+
           {/* follow-ups */}
-          {plan.follow_ups.length > 0 && (
+          {view.follow_ups.length > 0 && (
             <section className="rounded-2xl border border-[#E2E8E7] bg-white p-6">
               <Eyebrow>Appointments to keep</Eyebrow>
               <div className="mt-3 space-y-3">
-                {plan.follow_ups.map((f, i) => (
+                {view.follow_ups.map((f, i) => (
                   <div key={i} className="rounded-xl border border-[#F0DFC4] bg-[#FDF8F0] p-4">
                     <p className="text-[15px] font-semibold text-[#8A5A12]">{f.with}</p>
                     <p className="mt-0.5 text-sm font-medium text-[#B45309]">{f.when}</p>
@@ -451,11 +874,11 @@ export default function Home() {
           )}
 
           {/* activity restrictions — check off */}
-          {plan.activity_restrictions.length > 0 && (
+          {view.activity_restrictions.length > 0 && (
             <section className="rounded-2xl border border-[#E2E8E7] bg-white p-6">
               <Eyebrow>While you heal</Eyebrow>
               <ul className="mt-3 space-y-2">
-                {plan.activity_restrictions.map((r, i) => {
+                {view.activity_restrictions.map((r, i) => {
                   const checked = done.has(i);
                   return (
                     <li key={i}>
