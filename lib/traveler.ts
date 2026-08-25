@@ -13,27 +13,9 @@
 // surrounding labels and the condition line are translated.
 
 import Anthropic from "@anthropic-ai/sdk";
+import type { CarePlan, Medication } from "@/types/care-plan";
 
 const anthropic = new Anthropic();
-
-type Medication = {
-  name: string;
-  dose: string;
-  frequency: string;
-  purpose: string;
-  verified: boolean;
-  rxcui: string | null;
-  matchedName?: string;
-};
-
-type CarePlan = {
-  diagnosis: { summary: string; original_text: string };
-  medications: Medication[];
-  follow_ups: Array<{ with: string; when: string; reason: string }>;
-  activity_restrictions: string[];
-  warning_signs: string[];
-  reading_level: { original_grade: number | null; simplified_grade: number | null };
-};
 
 export type TravelerCard = {
   language: string;

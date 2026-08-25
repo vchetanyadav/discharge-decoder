@@ -1,923 +1,766 @@
 "use client";
 
-import { useState } from "react";
-import MedicationTimeline from "./components/MedicationTimeline";
+import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 
-/* ---------- types ---------- */
-
-type Medication = {
-  name: string;
-  dose: string;
-  frequency: string;
-  purpose: string;
-  verified: boolean;
-  rxcui: string | null;
-  matchedName?: string;
-};
-
-type FollowUp = { with: string; when: string; reason: string };
-
-type CarePlan = {
-  source?: { kind: string; name?: string };
-  diagnosis: { summary: string; original_text: string };
-  medications: Medication[];
-  follow_ups: FollowUp[];
-  activity_restrictions: string[];
-  warning_signs: string[];
-  reading_level: { original_grade: number | null; simplified_grade: number | null };
-};
-
-type SafetyFlag = {
-  field: string;
-  english: string;
-  backTranslated: string;
-  note: string;
-};
-
-type TranslationResponse = {
-  plan: CarePlan;
-  safetyFlags: SafetyFlag[];
-  language: string;
-};
-
-type ApiError = { error: string };
-
-type TravelerCard = {
-  language: string;
-  labels: {
-    title: string;
-    condition: string;
-    medications: string;
-    allergies: string;
-    emergency: string;
-    disclaimer: string;
-  };
-  conditionLine: string;
-  medications: Array<{ genericName: string; dose: string; frequency: string }>;
-  emergencyPhrases: string[];
-  allergiesNote: string;
-};
-
-// Languages offered for the full plan translation (kept shorter — each is a
-// heavier operation with a safety round-trip).
-const LANGUAGES = ["English", "Spanish", "Hindi"] as const;
-
-// Destination languages for the compact Traveler Card (can be broad — it's a
-// small, fast localization). Grouped for a usable dropdown.
-const TRAVEL_LANGUAGES = [
-  "Spanish",
-  "French",
-  "German",
-  "Italian",
-  "Portuguese",
-  "Mandarin Chinese",
-  "Japanese",
-  "Korean",
-  "Hindi",
-  "Arabic",
-  "Russian",
-  "Turkish",
-  "Thai",
-  "Vietnamese",
-  "Indonesian",
-  "Dutch",
-  "Greek",
-  "Polish",
-];
-
-/* ---------- calendar (.ics) export ---------- */
-
-function pad(n: number) {
-  return String(n).padStart(2, "0");
-}
-
-function toICSDate(d: Date) {
-  return (
-    d.getUTCFullYear() +
-    pad(d.getUTCMonth() + 1) +
-    pad(d.getUTCDate()) +
-    "T" +
-    pad(d.getUTCHours()) +
-    pad(d.getUTCMinutes()) +
-    "00Z"
-  );
-}
-
-function downloadFollowUpICS(f: FollowUp) {
-  const parsed = new Date(f.when);
-  const hasValidDate = !isNaN(parsed.getTime());
-  // If we can't parse the date text, still make a usable reminder for today,
-  // with the original wording in the notes so nothing is lost.
-  const start = hasValidDate ? parsed : new Date();
-  const end = new Date(start.getTime() + 30 * 60 * 1000);
-
-  const title = `Follow-up: ${f.with}`;
-  const description = [f.reason, hasValidDate ? "" : `When: ${f.when}`]
-    .filter(Boolean)
-    .join(" — ");
-
-  const ics = [
-    "BEGIN:VCALENDAR",
-    "VERSION:2.0",
-    "PRODID:-//Discharge Decoder//EN",
-    "BEGIN:VEVENT",
-    `UID:${Date.now()}@discharge-decoder`,
-    `DTSTAMP:${toICSDate(new Date())}`,
-    `DTSTART:${toICSDate(start)}`,
-    `DTEND:${toICSDate(end)}`,
-    `SUMMARY:${title}`,
-    `DESCRIPTION:${description}`,
-    "BEGIN:VALARM",
-    "TRIGGER:-P1D",
-    "ACTION:DISPLAY",
-    "DESCRIPTION:Reminder",
-    "END:VALARM",
-    "END:VEVENT",
-    "END:VCALENDAR",
-  ].join("\r\n");
-
-  const blob = new Blob([ics], { type: "text/calendar;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "follow-up.ics";
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
-// Google Calendar "template" link — opens in the browser, no file needed.
-// This is the reliable path on Windows, where .ics files often have no
-// associated app.
-function googleCalUrl(f: FollowUp): string {
-  const parsed = new Date(f.when);
-  const valid = !isNaN(parsed.getTime());
-  const start = valid ? parsed : new Date();
-  const end = new Date(start.getTime() + 30 * 60 * 1000);
-  const details = [f.reason, valid ? "" : `When: ${f.when}`].filter(Boolean).join(" — ");
-  const params = new URLSearchParams({
-    action: "TEMPLATE",
-    text: `Follow-up: ${f.with}`,
-    dates: `${toICSDate(start)}/${toICSDate(end)}`,
-    details,
-  });
-  return `https://calendar.google.com/calendar/render?${params.toString()}`;
-}
-
-/* ---------- small UI atoms ---------- */
+/* ---------- shared atoms ---------- */
 
 function Eyebrow({ children }: { children: React.ReactNode }) {
   return (
-    <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[#5B6B6A]">
-      {children}
-    </p>
+    <p className="text-xs font-semibold uppercase tracking-[0.14em] text-[#5B6B6A]">{children}</p>
   );
 }
 
-/* ---------- reading-level meter (the signature element) ---------- */
+/* ---------- scroll-triggered reveal (respects prefers-reduced-motion) ---------- */
 
-function ReadingLevelMeter({ original, simplified }: { original: number; simplified: number }) {
-  const max = 14; // cap the scale at grade 14 (college)
-  const pos = (g: number) => `${Math.min(Math.max(g / max, 0), 1) * 100}%`;
-  const dropped = simplified < original;
+function Reveal({
+  children,
+  className = "",
+  delay = 0,
+}: {
+  children: React.ReactNode;
+  className?: string;
+  delay?: number;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
 
-  return (
-    <section className="rounded-2xl bg-[#0F766E] p-6 text-white sm:p-8">
-      <Eyebrow>
-        <span className="text-[#9FD8D2]">Plain-language rewrite</span>
-      </Eyebrow>
-      <div className="mt-3 flex items-end gap-3">
-        <span className="text-4xl font-semibold tabular-nums leading-none sm:text-5xl">
-          {original.toFixed(1)}
-        </span>
-        <span className="pb-1 text-2xl text-[#9FD8D2]" aria-hidden>
-          →
-        </span>
-        <span className="text-4xl font-semibold tabular-nums leading-none text-white sm:text-5xl">
-          {simplified.toFixed(1)}
-        </span>
-        <span className="pb-1.5 text-sm text-[#C7E7E3]">reading grade</span>
-      </div>
-      <p className="mt-2 text-sm text-[#DCF0EE]">
-        {dropped
-          ? `We rewrote your instructions to be easier to read — from a grade ${original.toFixed(
-              1
-            )} level down to grade ${simplified.toFixed(1)}.`
-          : `Your instructions are at a grade ${simplified.toFixed(1)} reading level.`}
-      </p>
-
-      {/* scale */}
-      <div className="relative mt-6 h-2 rounded-full bg-white/25">
-        <div
-          className="absolute -top-1 h-4 w-1 -translate-x-1/2 rounded bg-white/50"
-          style={{ left: pos(original) }}
-          aria-hidden
-        />
-        <div
-          className="absolute -top-1.5 h-5 w-1.5 -translate-x-1/2 rounded bg-white"
-          style={{ left: pos(simplified) }}
-          aria-hidden
-        />
-      </div>
-      <div className="mt-1.5 flex justify-between text-[10px] uppercase tracking-wider text-[#9FD8D2]">
-        <span>Easy</span>
-        <span>Hard</span>
-      </div>
-    </section>
-  );
-}
-
-/* ---------- read aloud (browser speech synthesis) ---------- */
-
-const TTS_LANG: Record<string, string> = {
-  English: "en-US",
-  Spanish: "es-ES",
-  Hindi: "hi-IN",
-};
-
-function ReadAloud({ text, language }: { text: string; language: string }) {
-  const [speaking, setSpeaking] = useState(false);
-
-  // Hide entirely if the browser has no speech synthesis.
-  const supported =
-    typeof window !== "undefined" && typeof window.speechSynthesis !== "undefined";
-  if (!supported) return null;
-
-  function toggle() {
-    if (speaking) {
-      window.speechSynthesis.cancel();
-      setSpeaking(false);
-      return;
-    }
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = TTS_LANG[language] ?? "en-US";
-    u.rate = 0.95;
-    u.onend = () => setSpeaking(false);
-    u.onerror = () => setSpeaking(false);
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(u);
-    setSpeaking(true);
-  }
+  useEffect(() => {
+    // Reduced-motion users get the CSS override below instead of this observer.
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const el = ref.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry.isIntersecting) {
+          setVisible(true);
+          observer.disconnect();
+        }
+      },
+      { threshold: 0.15, rootMargin: "0px 0px -40px 0px" }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   return (
-    <button
-      type="button"
-      onClick={toggle}
-      className="inline-flex items-center gap-1.5 rounded-lg border border-[#D2DEDC] bg-white px-3 py-1.5 text-xs font-medium text-[#16302E] hover:bg-[#EEF3F2]"
+    <div
+      ref={ref}
+      style={{ transitionDelay: visible ? `${delay}ms` : "0ms" }}
+      className={`transition-all duration-700 ease-out motion-reduce:transition-none motion-reduce:opacity-100 motion-reduce:translate-y-0 ${
+        visible ? "opacity-100 translate-y-0" : "opacity-0 translate-y-6"
+      } ${className}`}
     >
-      {speaking ? (
-        <>
-          <span className="h-2 w-2 rounded-sm bg-[#B91C1C]" aria-hidden /> Stop
-        </>
-      ) : (
-        <>
-          <span aria-hidden>▸</span> Read aloud
-        </>
-      )}
-    </button>
+      {children}
+    </div>
   );
 }
 
-/* ---------- main page ---------- */
+/* ---------- ambient page background: a slow, quiet particle drift ---------- */
+/* Plain canvas + rAF, no dependencies, fixed to the viewport so it sits behind
+   the whole page as you scroll. Respects prefers-reduced-motion by drawing a
+   single static frame instead of animating. */
+
+// Same green already used for "verified" states elsewhere in the app.
+const PARTICLE_GREEN: [number, number, number] = [21, 128, 61];
+
+function PageParticles() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    let width = 0;
+    let height = 0;
+    let particles: Array<{
+      x: number;
+      y: number;
+      r: number;
+      vx: number;
+      vy: number;
+      alpha: number;
+    }> = [];
+
+    function resize(rectWidth: number, rectHeight: number) {
+      if (rectWidth <= 0 || rectHeight <= 0) return;
+      width = rectWidth;
+      height = rectHeight;
+      canvas!.width = Math.round(width * dpr);
+      canvas!.height = Math.round(height * dpr);
+      ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const count = Math.round(Math.min(160, Math.max(50, (width * height) / 9000)));
+      particles = Array.from({ length: count }, () => ({
+        x: Math.random() * width,
+        y: Math.random() * height,
+        r: 1.4 + Math.random() * 2.4,
+        vx: (Math.random() - 0.5) * 0.1,
+        vy: -0.04 - Math.random() * 0.1,
+        alpha: 0.32 + Math.random() * 0.45,
+      }));
+    }
+
+    function draw() {
+      ctx!.clearRect(0, 0, width, height);
+      for (const p of particles) {
+        ctx!.beginPath();
+        ctx!.fillStyle = `rgba(${PARTICLE_GREEN[0]},${PARTICLE_GREEN[1]},${PARTICLE_GREEN[2]},${p.alpha})`;
+        ctx!.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx!.fill();
+      }
+    }
+
+    // ResizeObserver re-fires whenever the canvas's actual rendered box
+    // changes for any reason (window resize, or dev-mode CSS attaching a
+    // beat after mount) — a plain "resize" listener only covers the former.
+    const observer = new ResizeObserver(([entry]) => {
+      const { width: w, height: h } = entry.contentRect;
+      resize(w, h);
+      draw();
+    });
+    observer.observe(canvas);
+
+    if (reduced) {
+      return () => observer.disconnect();
+    }
+
+    let frameId = 0;
+    function step() {
+      for (const p of particles) {
+        p.x += p.vx;
+        p.y += p.vy;
+        if (p.y < -4) {
+          p.y = height + 4;
+          p.x = Math.random() * width;
+        }
+        if (p.x < -4) p.x = width + 4;
+        if (p.x > width + 4) p.x = -4;
+      }
+      draw();
+      frameId = requestAnimationFrame(step);
+    }
+    frameId = requestAnimationFrame(step);
+
+    return () => {
+      cancelAnimationFrame(frameId);
+      observer.disconnect();
+    };
+  }, []);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      aria-hidden
+      className="pointer-events-none fixed inset-0 -z-10 h-full w-full"
+    />
+  );
+}
+
+/* ---------- icons (inline SVG, single stroke family) ---------- */
+
+type IconProps = { className?: string };
+
+function IconDocumentCheck({ className = "h-6 w-6" }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <path
+        d="M7 3.5h7l4 4V19a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 19V5A1.5 1.5 0 0 1 7 3.5Z"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
+      />
+      <path d="M14 3.5V7a1 1 0 0 0 1 1h3.5" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round" />
+      <path d="M9 12h6M9 15h4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+      <path
+        d="m8.7 17.6 1.2 1.2 2.4-2.6"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function IconCapsuleCheck({ className = "h-6 w-6" }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <rect
+        x="3.5"
+        y="9.5"
+        width="17"
+        height="7"
+        rx="3.5"
+        transform="rotate(-32 12 13)"
+        stroke="currentColor"
+        strokeWidth="1.6"
+      />
+      <path d="m9.2 15.6 5.2-6.4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+      <circle cx="18.5" cy="6.5" r="4" fill="currentColor" className="opacity-[0.12]" />
+      <path
+        d="m16.7 6.6 1.2 1.2 2.1-2.4"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function IconWarningTriangle({ className = "h-6 w-6" }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <path
+        d="M12 3.75 21 19.25H3L12 3.75Z"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
+      />
+      <path d="M12 9.75v4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+      <circle cx="12" cy="16.4" r="1" fill="currentColor" />
+    </svg>
+  );
+}
+
+function IconGlobeCheck({ className = "h-6 w-6" }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <circle cx="11" cy="12" r="8" stroke="currentColor" strokeWidth="1.6" />
+      <path d="M3 12h16M11 4c2.5 2.3 2.5 13.7 0 16M11 4c-2.5 2.3-2.5 13.7 0 16" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+      <path
+        d="m16.5 18.2 1.4 1.4 2.6-2.9"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function IconTimeline({ className = "h-6 w-6" }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <path d="M5 5v14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+      <circle cx="5" cy="7.5" r="1.6" fill="currentColor" />
+      <circle cx="5" cy="12" r="1.6" fill="currentColor" />
+      <circle cx="5" cy="16.5" r="1.6" fill="currentColor" />
+      <path d="M9.5 7.5h9M9.5 12h6.5M9.5 16.5h8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function IconSpeaker({ className = "h-6 w-6" }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <path
+        d="M4 9.5h3.2L12 6v12l-4.8-3.5H4a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1Z"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
+      />
+      <path d="M16.3 8.7a5 5 0 0 1 0 6.6M19 6.3a9 9 0 0 1 0 11.4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function IconTravelCard({ className = "h-6 w-6" }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <rect x="3" y="5.5" width="18" height="13" rx="2" stroke="currentColor" strokeWidth="1.6" />
+      <circle cx="8.3" cy="10.7" r="1.7" stroke="currentColor" strokeWidth="1.4" />
+      <path d="M5.7 15.3c.5-1.4 1.5-2.1 2.6-2.1s2.1.7 2.6 2.1" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+      <path d="M14.5 9.7h4M14.5 12.2h4M14.5 14.7h2.6" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function IconUpload({ className = "h-7 w-7" }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <path d="M12 15V4" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+      <path d="m8 8 4-4 4 4" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M5 15v3.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V15" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function IconDecode({ className = "h-7 w-7" }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <rect x="3.5" y="5" width="17" height="14" rx="2" stroke="currentColor" strokeWidth="1.7" />
+      <path d="M7.5 9.5h9M7.5 12.5h5.5M7.5 15.5h7.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function IconChecklist({ className = "h-7 w-7" }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <path d="M5 6.5h14M5 12h14M5 17.5h9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" className="opacity-40" />
+      <path
+        d="m4 6.5 1 1 1.6-1.8M4 17.5l1 1 1.6-1.8"
+        stroke="currentColor"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <rect x="3.3" y="10.8" width="2.4" height="2.4" rx="0.5" stroke="currentColor" strokeWidth="1.5" />
+    </svg>
+  );
+}
+
+function IconArrowRight({ className = "h-4 w-4" }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <path d="M4 12h15M13 6l6 6-6 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function IconChevronRight({ className = "h-5 w-5" }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden>
+      <path d="M9 5l7 7-7 7" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/* ---------- hero signature moment: jargon -> plain language, grade countdown ---------- */
+
+const JARGON_LINE =
+  "Pt d/c’d on Metoprolol Tartrate 25mg PO BID. F/u c/o SOB or palpitations. F/u w/ cardiology in 7–10 days re: titration.";
+const PLAIN_LINE =
+  "Take your heart medicine (Metoprolol) twice a day — morning and night. Call your doctor right away if you feel short of breath or your heart racing. See your heart doctor again within the next week or two.";
+
+function HeroDecoder() {
+  const [isPlain, setIsPlain] = useState(false);
+  const [grade, setGrade] = useState(12);
+
+  useEffect(() => {
+    // Reduced-motion users see the static "decoded" card rendered below instead.
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+
+    let cancelled = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const wait = (ms: number) =>
+      new Promise<void>((resolve) => {
+        timers.push(setTimeout(resolve, ms));
+      });
+
+    async function cycle() {
+      while (!cancelled) {
+        setIsPlain(false);
+        setGrade(12);
+        await wait(1900);
+        if (cancelled) break;
+
+        setIsPlain(true);
+        for (let g = 11; g >= 5; g--) {
+          await wait(95);
+          if (cancelled) break;
+          setGrade(g);
+        }
+        await wait(3600);
+      }
+    }
+    cycle();
+
+    return () => {
+      cancelled = true;
+      timers.forEach(clearTimeout);
+    };
+  }, []);
+
+  return (
+    <>
+      {/* Animated version — hidden entirely for prefers-reduced-motion users. */}
+      <div className="motion-reduce:hidden">
+        <DecoderCard isPlain={isPlain} grade={grade} animated />
+      </div>
+      {/* Static "decoded" end-state — the only version reduced-motion users see. */}
+      <div className="hidden motion-reduce:block">
+        <DecoderCard isPlain grade={5} animated={false} />
+      </div>
+    </>
+  );
+}
+
+function DecoderCard({
+  isPlain,
+  grade,
+  animated,
+}: {
+  isPlain: boolean;
+  grade: number;
+  animated: boolean;
+}) {
+  const transition = animated ? "transition-all duration-700 ease-out" : "";
+  return (
+    <div className="relative rounded-2xl border border-[#E2E8E7] bg-white p-6 shadow-[0_1px_2px_rgba(15,23,22,0.04),0_20px_44px_-24px_rgba(15,23,22,0.22)] sm:p-7">
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-xs font-semibold uppercase tracking-[0.14em] text-[#5B6B6A]">
+          {isPlain ? "Plain language" : "Hospital paperwork"}
+        </span>
+        <span
+          className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+            animated ? "transition-colors duration-500" : ""
+          } ${isPlain ? "bg-[#E7F3EC] text-[#15803D]" : "bg-[#FBF1E4] text-[#B45309]"}`}
+        >
+          {isPlain ? "✓ Decoded" : "Hard to read"}
+        </span>
+      </div>
+
+      <div className="mt-4 grid">
+        <p
+          className={`col-start-1 row-start-1 font-mono text-[13.5px] leading-relaxed text-[#16302E]/70 ${transition} ${
+            isPlain ? "opacity-0 -translate-y-1" : "opacity-100 translate-y-0"
+          }`}
+        >
+          {JARGON_LINE}
+        </p>
+        <p
+          className={`col-start-1 row-start-1 text-[15.5px] leading-relaxed text-[#16302E] ${transition} ${
+            animated ? "delay-150" : ""
+          } ${isPlain ? "opacity-100 translate-y-0" : "opacity-0 translate-y-1"}`}
+        >
+          {PLAIN_LINE}
+        </p>
+      </div>
+
+      <div className="mt-6 border-t border-[#E2E8E7] pt-5">
+        <div className="flex items-end gap-2">
+          <span className="text-4xl font-semibold tabular-nums leading-none text-[#0F766E] sm:text-5xl">
+            {grade}
+          </span>
+          <span className="pb-1 text-sm text-[#5B6B6A]">reading grade level</span>
+        </div>
+        <div className="relative mt-4 h-2 rounded-full bg-[#E2E8E7]">
+          <div
+            className={`absolute -top-1 h-4 w-1.5 -translate-x-1/2 rounded bg-[#0F766E] ${
+              animated ? "transition-[left] duration-300 ease-out" : ""
+            }`}
+            style={{ left: `${(Math.min(Math.max(grade, 0), 14) / 14) * 100}%` }}
+            aria-hidden
+          />
+        </div>
+        <div className="mt-1.5 flex justify-between text-[10px] uppercase tracking-wider text-[#9AA8A7]">
+          <span>Easy</span>
+          <span>Hard</span>
+        </div>
+      </div>
+
+      <p className="mt-4 text-[11px] italic text-[#9AA8A7]">
+        Example only — not a real patient’s information.
+      </p>
+    </div>
+  );
+}
+
+/* ---------- feature card ---------- */
+
+function FeatureCard({
+  icon,
+  iconWrapClassName = "bg-[#EAF3F2] text-[#0F766E]",
+  title,
+  description,
+}: {
+  icon: React.ReactNode;
+  iconWrapClassName?: string;
+  title: string;
+  description: string;
+}) {
+  return (
+    <div className="group h-full rounded-2xl border border-[#E2E8E7] bg-white p-6 transition-all duration-200 ease-out hover:-translate-y-1 hover:border-[#CFE3E1] hover:shadow-[0_20px_44px_-28px_rgba(15,23,22,0.28)]">
+      <span
+        className={`inline-flex h-11 w-11 items-center justify-center rounded-xl transition-transform duration-200 ease-out group-hover:scale-105 ${iconWrapClassName}`}
+      >
+        {icon}
+      </span>
+      <h3 className="mt-4 text-[15px] font-semibold text-[#16302E]">{title}</h3>
+      <p className="mt-1.5 text-sm leading-relaxed text-[#5B6B6A]">{description}</p>
+    </div>
+  );
+}
+
+/* ---------- how-it-works step ---------- */
+
+function Step({
+  index,
+  accent,
+  icon,
+  title,
+  description,
+}: {
+  index: number;
+  accent: "teal" | "amber";
+  icon: React.ReactNode;
+  title: string;
+  description: string;
+}) {
+  const badge =
+    accent === "teal" ? "bg-[#0F766E] text-white" : "bg-[#B45309] text-white";
+  const iconWrap = accent === "teal" ? "bg-[#EAF3F2] text-[#0F766E]" : "bg-[#FBF1E4] text-[#B45309]";
+  return (
+    <div className="flex-1 rounded-2xl border border-[#E2E8E7] bg-white p-6">
+      <div className="flex items-center gap-3">
+        <span className={`flex h-8 w-8 flex-none items-center justify-center rounded-full text-sm font-semibold ${badge}`}>
+          {index}
+        </span>
+        <span className={`inline-flex h-11 w-11 items-center justify-center rounded-xl ${iconWrap}`}>
+          {icon}
+        </span>
+      </div>
+      <h3 className="mt-4 text-[15px] font-semibold text-[#16302E]">{title}</h3>
+      <p className="mt-1.5 text-sm leading-relaxed text-[#5B6B6A]">{description}</p>
+    </div>
+  );
+}
+
+/* ---------- page ---------- */
 
 export default function Home() {
-  const [file, setFile] = useState<File | null>(null);
-  const [text, setText] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [plan, setPlan] = useState<CarePlan | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [done, setDone] = useState<Set<number>>(new Set());
-  const [calMenu, setCalMenu] = useState<number | null>(null);
-  const [lang, setLang] = useState<string>("English");
-  const [translating, setTranslating] = useState(false);
-  const [translated, setTranslated] = useState<TranslationResponse | null>(null);
-  const [travelLang, setTravelLang] = useState<string>("Mandarin Chinese");
-  const [travelLoading, setTravelLoading] = useState(false);
-  const [card, setCard] = useState<TravelerCard | null>(null);
-  const [originalPlan, setOriginalPlan] = useState<CarePlan | null>(null);
-  const [level, setLevel] = useState<"simplest" | "balanced" | "detailed">("balanced");
-  const [leveling, setLeveling] = useState(false);
-
-  const canSubmit = (file !== null || text.trim().length > 0) && !loading;
-
-  async function handleAnalyze() {
-    setLoading(true);
-    setError(null);
-    setPlan(null);
-    setDone(new Set());
-    try {
-      const formData = new FormData();
-      if (file) formData.append("file", file);
-      if (text.trim()) formData.append("text", text);
-      const res = await fetch("/api/analyze", { method: "POST", body: formData });
-      const data = await res.json();
-      if (!res.ok) {
-        setError((data as ApiError).error ?? "That did not work. Try again.");
-        return;
-      }
-      setPlan(data as CarePlan);
-      // Keep the pre-simplified grounded plan so we can re-write at other levels.
-      if (data.originalPlan) setOriginalPlan(data.originalPlan as CarePlan);
-      setLevel("balanced");
-    } catch {
-      setError("Could not reach the server. Check your connection and try again.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function changeLevel(next: "simplest" | "balanced" | "detailed") {
-    if (next === level || !originalPlan) return;
-    setError(null);
-    setLevel(next);
-    setLeveling(true);
-    // Reading level applies to the English plan; drop any active translation.
-    setTranslated(null);
-    setLang("English");
-    try {
-      const res = await fetch("/api/resimplify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plan: originalPlan, level: next }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError((data as ApiError).error ?? "Could not adjust the reading level.");
-        return;
-      }
-      setPlan(data as CarePlan);
-    } catch {
-      setError("Could not adjust the reading level right now.");
-    } finally {
-      setLeveling(false);
-    }
-  }
-
-  function reset() {
-    setFile(null);
-    setText("");
-    setPlan(null);
-    setError(null);
-    setDone(new Set());
-    setCalMenu(null);
-    setLang("English");
-    setTranslated(null);
-    setCard(null);
-    setOriginalPlan(null);
-    setLevel("balanced");
-  }
-
-  async function generateTravelerCard() {
-    setError(null);
-    setTravelLoading(true);
-    setCard(null);
-    try {
-      const res = await fetch("/api/traveler-card", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plan, language: travelLang }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError((data as ApiError).error ?? "Could not build the card. Try again.");
-        return;
-      }
-      setCard(data as TravelerCard);
-    } catch {
-      setError("Could not build the card right now. Check your connection.");
-    } finally {
-      setTravelLoading(false);
-    }
-  }
-
-  async function selectLanguage(target: string) {
-    setError(null);
-    if (target === "English") {
-      setLang("English");
-      return;
-    }
-    // Reuse an existing translation if we already have it for this language.
-    if (translated?.language === target) {
-      setLang(target);
-      return;
-    }
-    setLang(target);
-    setTranslating(true);
-    try {
-      const res = await fetch("/api/translate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plan, language: target }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setError((data as ApiError).error ?? "Could not translate. Try again.");
-        setLang("English");
-        return;
-      }
-      setTranslated(data as TranslationResponse);
-    } catch {
-      setError("Could not translate right now. Check your connection.");
-      setLang("English");
-    } finally {
-      setTranslating(false);
-    }
-  }
-
-  function toggleDone(i: number) {
-    setDone((prev) => {
-      const next = new Set(prev);
-      if (next.has(i)) {
-        next.delete(i);
-      } else {
-        next.add(i);
-      }
-      return next;
-    });
-  }
-
-  /* ----- input screen ----- */
-  if (!plan) {
-    return (
-      <main className="min-h-screen bg-[#F5F7F7] text-[#16302E]">
-        <div className="mx-auto max-w-xl px-6 py-14">
-          <Eyebrow>Discharge Decoder</Eyebrow>
-          <h1 className="mt-2 text-2xl font-semibold tracking-tight">
-            Turn hospital papers into a plan you can follow.
-          </h1>
-          <p className="mt-2 text-sm text-[#5B6B6A]">
-            Add your discharge summary and get a calm, plain-language care plan. Nothing is stored.
-          </p>
-
-          <div className="mt-8 rounded-2xl border border-[#E2E8E7] bg-white p-6">
-            <label htmlFor="file" className="block text-sm font-medium">
-              Upload your discharge summary
-            </label>
-            <p className="mt-1 text-xs text-[#5B6B6A]">A photo or PDF works.</p>
-            <input
-              id="file"
-              type="file"
-              accept="image/*,application/pdf"
-              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-              className="mt-2 block w-full text-sm file:mr-3 file:rounded-lg file:border-0 file:bg-[#E6F1F0] file:px-3 file:py-2 file:text-sm file:font-medium file:text-[#0F766E]"
-            />
-
-            <div className="my-5 flex items-center gap-3 text-[10px] font-semibold uppercase tracking-wider text-[#9AA8A7]">
-              <span className="h-px flex-1 bg-[#E2E8E7]" />
-              or
-              <span className="h-px flex-1 bg-[#E2E8E7]" />
-            </div>
-
-            <label htmlFor="text" className="block text-sm font-medium">
-              Paste the text instead
-            </label>
-            <textarea
-              id="text"
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              rows={5}
-              placeholder="Paste your discharge instructions here."
-              className="mt-2 block w-full rounded-lg border border-[#E2E8E7] p-3 text-sm outline-none focus:border-[#0F766E] focus:ring-2 focus:ring-[#0F766E]/20"
-            />
-
-            <button
-              type="button"
-              onClick={handleAnalyze}
-              disabled={!canSubmit}
-              className="mt-5 w-full rounded-lg bg-[#0F766E] px-4 py-3 text-sm font-medium text-white transition hover:bg-[#0B5F58] focus:outline-none focus:ring-2 focus:ring-[#0F766E]/40 disabled:opacity-40"
-            >
-              {loading ? "Reading your document…" : "Create my care plan"}
-            </button>
-
-            {error && (
-              <p className="mt-4 rounded-lg border border-[#F1C4C4] bg-[#FCECEC] p-3 text-sm text-[#B91C1C]">
-                {error}
-              </p>
-            )}
-          </div>
-
-          <p className="mt-6 text-xs text-[#5B6B6A]">
-            This is not medical advice. Always confirm with your healthcare provider.
-          </p>
-        </div>
-      </main>
-    );
-  }
-
-  /* ----- care plan screen ----- */
-  const rl = plan.reading_level;
-  const showMeter = rl.original_grade != null && rl.simplified_grade != null;
-
-  // Which plan to render: the translation if a non-English language is active,
-  // otherwise the original English plan.
-  const view = lang !== "English" && translated ? translated.plan : plan;
-  const safetyFlags = lang !== "English" && translated ? translated.safetyFlags : [];
-
-  // Plain narration text for read-aloud, built from the visible plan.
-  const readText = [
-    view.diagnosis.summary,
-    view.medications.length
-      ? "Your medicines. " +
-        view.medications
-          .map((m) => `${m.name}, ${m.dose}, ${m.frequency}. ${m.purpose}`)
-          .join(" ")
-      : "",
-    view.warning_signs.length ? "Get help right away if: " + view.warning_signs.join(" ") : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-
   return (
-    <main className="min-h-screen bg-[#F5F7F7] text-[#16302E]">
-      <div className="mx-auto max-w-xl px-6 py-10">
-        <div className="flex items-center justify-between print:hidden">
-          <Eyebrow>Your care plan</Eyebrow>
-          <div className="flex items-center gap-2">
-            <ReadAloud text={readText} language={lang} />
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#D2DEDC] bg-white px-3 py-1.5 text-xs font-medium text-[#16302E] hover:bg-[#EEF3F2]"
-            >
-              <span aria-hidden>⎙</span> Print / Save PDF
-            </button>
-            <button
-              type="button"
-              onClick={reset}
-              className="rounded-lg border border-[#E2E8E7] bg-white px-3 py-1.5 text-xs font-medium text-[#16302E] hover:bg-[#EEF3F2]"
-            >
-              Decode another
-            </button>
+    <main className="isolate min-h-screen bg-[#F5F7F7] text-[#16302E]">
+      <PageParticles />
+
+      {/* nav */}
+      <header className="sticky top-0 z-50 border-b border-[#E2E8E7] bg-[#F5F7F7]/85 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4 sm:px-8 lg:px-10">
+          <span className="flex items-center gap-2 text-[15px] font-semibold tracking-tight text-[#16302E]">
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#0F766E] text-white">
+              <IconDocumentCheck className="h-[18px] w-[18px]" />
+            </span>
+            Discharge Decoder
+          </span>
+          <Link
+            href="/app"
+            className="cursor-pointer rounded-lg bg-[#0F766E] px-4 py-2 text-sm font-medium text-white transition-colors duration-200 hover:bg-[#0B5F58] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 focus-visible:ring-offset-2 focus-visible:ring-offset-[#F5F7F7]"
+          >
+            Get started
+          </Link>
+        </div>
+      </header>
+
+      {/* hero */}
+      <section className="relative overflow-hidden">
+        <div className="relative mx-auto grid max-w-7xl gap-14 px-6 pb-20 pt-14 sm:px-8 sm:pt-20 lg:grid-cols-2 lg:items-center lg:px-10 lg:pb-28 lg:pt-24">
+          <div>
+            <Reveal>
+              <Eyebrow>Plain-language care plans</Eyebrow>
+            </Reveal>
+            <Reveal delay={80}>
+              <h1 className="mt-4 text-4xl font-semibold leading-[1.1] tracking-tight text-[#16302E] sm:text-5xl">
+                Hospital discharge papers, turned into a plan you can actually follow.
+              </h1>
+            </Reveal>
+            <Reveal delay={160}>
+              <p className="mt-5 max-w-lg text-lg leading-relaxed text-[#5B6B6A]">
+                Upload a photo or PDF of your discharge summary. Get back a calm, plain-language
+                care plan with verified medications, warning signs, and follow-ups — in
+                minutes.
+              </p>
+            </Reveal>
+            <Reveal delay={240}>
+              <div className="mt-8 flex flex-wrap items-center gap-4">
+                <Link
+                  href="/app"
+                  className="group inline-flex cursor-pointer items-center gap-2 rounded-xl bg-[#0F766E] px-6 py-3.5 text-[15px] font-semibold text-white transition-colors duration-200 hover:bg-[#0B5F58] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 focus-visible:ring-offset-2 focus-visible:ring-offset-[#F5F7F7]"
+                >
+                  Decode my discharge papers
+                  <IconArrowRight className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5" />
+                </Link>
+                <a
+                  href="#how-it-works"
+                  className="cursor-pointer rounded-xl px-2 py-3.5 text-[15px] font-medium text-[#16302E] underline decoration-[#CFE3E1] decoration-2 underline-offset-4 transition-colors duration-200 hover:text-[#0F766E] hover:decoration-[#0F766E] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 focus-visible:ring-offset-2 focus-visible:ring-offset-[#F5F7F7]"
+                >
+                  See how it works
+                </a>
+              </div>
+            </Reveal>
+            <Reveal delay={300}>
+              <p className="mt-6 text-xs text-[#9AA8A7]">
+                Nothing is stored. Not a substitute for medical advice — always confirm with
+                your healthcare provider.
+              </p>
+            </Reveal>
+          </div>
+
+          <Reveal delay={200}>
+            <HeroDecoder />
+          </Reveal>
+        </div>
+      </section>
+
+      {/* trust / impact band */}
+      <section className="border-y border-[#E2E8E7] bg-[#EFF4F3]/85 backdrop-blur-sm">
+        <Reveal className="mx-auto max-w-3xl px-6 py-16 text-center sm:px-8 lg:px-10">
+          <Eyebrow>Why this matters</Eyebrow>
+          <p className="mx-auto mt-4 text-xl leading-relaxed text-[#16302E] sm:text-2xl">
+            Discharge instructions are often written well above the reading level most patients
+            are comfortable with.
+          </p>
+          <p className="mx-auto mt-4 max-w-2xl text-[15px] leading-relaxed text-[#5B6B6A]">
+            That gap makes it harder to know which medicines to take, what symptoms mean trouble,
+            and when to follow up — and low health literacy is a well-documented contributor
+            to preventable hospital readmissions. Discharge Decoder closes that gap without
+            changing what your care team told you, only how clearly it’s said.
+          </p>
+        </Reveal>
+      </section>
+
+      {/* features */}
+      <section id="features" className="mx-auto max-w-7xl px-6 py-20 sm:px-8 lg:px-10">
+        <Reveal className="mx-auto max-w-2xl text-center">
+          <Eyebrow>Everything in one plan</Eyebrow>
+          <h2 className="mt-3 text-3xl font-semibold tracking-tight text-[#16302E] sm:text-4xl">
+            One upload, a complete care plan
+          </h2>
+          <p className="mt-3 text-[15px] leading-relaxed text-[#5B6B6A]">
+            Every discharge summary gets the same careful treatment.
+          </p>
+        </Reveal>
+
+        <div className="mt-12 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+          <Reveal delay={0}>
+            <FeatureCard
+              icon={<IconDocumentCheck />}
+              title="Plain-language rewrite"
+              description="Dense medical jargon rewritten in plain language, with a measurable reading-level score so you can see the improvement."
+            />
+          </Reveal>
+          <Reveal delay={60}>
+            <FeatureCard
+              icon={<IconCapsuleCheck />}
+              title="RxNorm drug verification"
+              description="Every medication is checked against the NIH RxNorm database, so you know exactly what you're taking and why."
+            />
+          </Reveal>
+          <Reveal delay={120}>
+            <FeatureCard
+              icon={<IconWarningTriangle />}
+              iconWrapClassName="bg-[#FDF0F0] text-[#B91C1C]"
+              title="Warning signs, highlighted"
+              description="Symptoms that mean 'call your doctor now' are pulled out and shown clearly, so they never get lost in the fine print."
+            />
+          </Reveal>
+          <Reveal delay={180}>
+            <FeatureCard
+              icon={<IconGlobeCheck />}
+              title="Translation with a safety check"
+              description="Read your plan in another language. Each translation is back-checked against the original to catch shifts in medical meaning."
+            />
+          </Reveal>
+          <Reveal delay={240}>
+            <FeatureCard
+              icon={<IconTimeline />}
+              title="Interactive medication timeline"
+              description="Your day, laid out by dose — morning, afternoon, evening, and night — with a simple way to check off what you've taken."
+            />
+          </Reveal>
+          <Reveal delay={300}>
+            <FeatureCard
+              icon={<IconSpeaker />}
+              title="Voice read-aloud"
+              description="Prefer to listen? Your care plan can be read aloud, in the language you're viewing it in."
+            />
+          </Reveal>
+          <Reveal delay={360}>
+            <FeatureCard
+              icon={<IconTravelCard />}
+              title="Traveler Emergency Card"
+              description="A compact card with your condition and medications — by generic name — in the local language, to hand a pharmacist or doctor abroad."
+            />
+          </Reveal>
+        </div>
+      </section>
+
+      {/* how it works */}
+      <section id="how-it-works" className="bg-white/85 backdrop-blur-sm">
+        <div className="mx-auto max-w-7xl px-6 py-20 sm:px-8 lg:px-10">
+          <Reveal className="mx-auto max-w-2xl text-center">
+            <Eyebrow>How it works</Eyebrow>
+            <h2 className="mt-3 text-3xl font-semibold tracking-tight text-[#16302E] sm:text-4xl">
+              Three steps, a few minutes
+            </h2>
+          </Reveal>
+
+          <div className="mt-12 flex flex-col items-stretch gap-6 md:flex-row md:items-start">
+            <Reveal delay={0} className="flex flex-1">
+              <Step
+                index={1}
+                accent="teal"
+                icon={<IconUpload />}
+                title="Upload"
+                description="Add a photo or PDF of your discharge summary, or paste the text directly. Nothing is stored."
+              />
+            </Reveal>
+            <div className="hidden items-center justify-center text-[#CFE3E1] md:flex md:pt-10" aria-hidden>
+              <IconChevronRight className="h-6 w-6" />
+            </div>
+            <Reveal delay={100} className="flex flex-1">
+              <Step
+                index={2}
+                accent="teal"
+                icon={<IconDecode />}
+                title="We decode & verify"
+                description="We rewrite it in plain language, verify every medication against RxNorm, and pull out warning signs and follow-ups."
+              />
+            </Reveal>
+            <div className="hidden items-center justify-center text-[#CFE3E1] md:flex md:pt-10" aria-hidden>
+              <IconChevronRight className="h-6 w-6" />
+            </div>
+            <Reveal delay={200} className="flex flex-1">
+              <Step
+                index={3}
+                accent="amber"
+                icon={<IconChecklist />}
+                title="Follow your plan"
+                description="Check off medications and restrictions, add appointments to your calendar, and print or share when you're ready."
+              />
+            </Reveal>
           </div>
         </div>
+      </section>
 
-        {/* reading level */}
-        <div className="mt-4 flex flex-wrap items-center gap-2 print:hidden">
-          <span className="text-xs font-medium text-[#5B6B6A]">Detail level:</span>
-          {(["simplest", "balanced", "detailed"] as const).map((lv) => {
-            const labels = { simplest: "Simplest", balanced: "Balanced", detailed: "More detail" };
-            const active = level === lv;
-            return (
-              <button
-                key={lv}
-                type="button"
-                disabled={leveling || !originalPlan}
-                onClick={() => changeLevel(lv)}
-                className={`rounded-full px-3 py-1 text-xs font-medium transition disabled:opacity-50 ${
-                  active
-                    ? "bg-[#16302E] text-white"
-                    : "border border-[#D2DEDC] bg-white text-[#16302E] hover:bg-[#EEF3F2]"
-                }`}
-              >
-                {labels[lv]}
-              </button>
-            );
-          })}
-          {leveling && <span className="text-xs text-[#5B6B6A]">Rewriting…</span>}
-        </div>
-
-        {/* language selector */}
-        <div className="mt-3 flex flex-wrap items-center gap-2 print:hidden">
-          <span className="text-xs font-medium text-[#5B6B6A]">Read in:</span>
-          {LANGUAGES.map((l) => {
-            const active = lang === l;
-            return (
-              <button
-                key={l}
-                type="button"
-                disabled={translating}
-                onClick={() => selectLanguage(l)}
-                className={`rounded-full px-3 py-1 text-xs font-medium transition disabled:opacity-50 ${
-                  active
-                    ? "bg-[#0F766E] text-white"
-                    : "border border-[#D2DEDC] bg-white text-[#16302E] hover:bg-[#EEF3F2]"
-                }`}
-              >
-                {l}
-              </button>
-            );
-          })}
-          {translating && (
-            <span className="text-xs text-[#5B6B6A]">Translating…</span>
-          )}
-        </div>
-
-        {error && (
-          <p className="mt-3 rounded-lg border border-[#F1C4C4] bg-[#FCECEC] p-3 text-sm text-[#B91C1C]">
-            {error}
+      {/* final CTA */}
+      <section className="bg-[#0F766E]/95 backdrop-blur-sm">
+        <Reveal className="mx-auto max-w-3xl px-6 py-20 text-center sm:px-8 lg:px-10">
+          <h2 className="text-3xl font-semibold tracking-tight text-white sm:text-4xl">
+            Bring your discharge papers. Leave with a plan.
+          </h2>
+          <p className="mx-auto mt-4 max-w-xl text-[15px] leading-relaxed text-[#DCF0EE]">
+            It takes a few minutes to turn confusing paperwork into a care plan you can actually
+            follow.
           </p>
-        )}
-
-        <div className="mt-5 space-y-5">
-          {/* back-translation safety check result */}
-          {lang !== "English" && translated && (
-            <section
-              className={`rounded-xl border p-4 ${
-                safetyFlags.length > 0
-                  ? "border-[#F0DFC4] bg-[#FDF8F0]"
-                  : "border-[#CDE7D6] bg-[#EEF7F1]"
-              }`}
+          <div className="mt-8">
+            <Link
+              href="/app"
+              className="group inline-flex cursor-pointer items-center gap-2 rounded-xl bg-white px-6 py-3.5 text-[15px] font-semibold text-[#0F766E] transition-colors duration-200 hover:bg-[#DCF0EE] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0F766E]"
             >
-              {safetyFlags.length > 0 ? (
-                <>
-                  <p className="text-sm font-semibold text-[#8A5A12]">
-                    Translation safety check: {safetyFlags.length} item
-                    {safetyFlags.length > 1 ? "s" : ""} to double-check
-                  </p>
-                  <p className="mt-1 text-xs text-[#5B6B6A]">
-                    We translated this back to English and compared it. These may have shifted in
-                    meaning — confirm with your provider:
-                  </p>
-                  <ul className="mt-2 space-y-2">
-                    {safetyFlags.map((flag, i) => (
-                      <li key={i} className="rounded-lg bg-white/70 p-2 text-xs">
-                        <span className="font-medium text-[#8A5A12]">{flag.field}: </span>
-                        <span className="text-[#5B6B6A]">{flag.note}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </>
-              ) : (
-                <p className="text-sm font-medium text-[#15803D]">
-                  ✓ Translation safety check passed — no change in medical meaning found.
-                </p>
-              )}
-            </section>
-          )}
+              Create my care plan
+              <IconArrowRight className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5" />
+            </Link>
+          </div>
+        </Reveal>
+      </section>
 
-          {showMeter && (
-            <ReadingLevelMeter
-              original={rl.original_grade as number}
-              simplified={rl.simplified_grade as number}
-            />
-          )}
-
-          {/* Traveler Emergency Card */}
-          <section className="rounded-2xl border border-[#CBD9E6] bg-[#F4F8FC] p-6 print:hidden">
-            <Eyebrow>Traveling abroad?</Eyebrow>
-            <p className="mt-2 text-sm text-[#5B6B6A]">
-              Make a card to show a pharmacist or doctor in another country — your condition and
-              medicines (with generic names) in the local language.
-            </p>
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <select
-                value={travelLang}
-                onChange={(e) => setTravelLang(e.target.value)}
-                className="rounded-lg border border-[#CBD9E6] bg-white px-3 py-2 text-sm outline-none focus:border-[#2563A6]"
-              >
-                {TRAVEL_LANGUAGES.map((l) => (
-                  <option key={l} value={l}>
-                    {l}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                disabled={travelLoading}
-                onClick={generateTravelerCard}
-                className="rounded-lg bg-[#2563A6] px-4 py-2 text-sm font-medium text-white hover:bg-[#1E4E85] disabled:opacity-50"
-              >
-                {travelLoading ? "Building card…" : "Make travel card"}
-              </button>
-            </div>
-
-            {card && (
-              <div className="mt-4 rounded-xl border-2 border-[#2563A6] bg-white p-5">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-base font-semibold text-[#1E4E85]">{card.labels.title}</h3>
-                  <span className="text-xs font-medium text-[#5B6B6A]">{card.language}</span>
-                </div>
-
-                <div className="mt-3">
-                  <p className="text-[11px] font-semibold uppercase tracking-wide text-[#5B6B6A]">
-                    {card.labels.condition}
-                  </p>
-                  <p className="mt-0.5 text-[15px]">{card.conditionLine}</p>
-                </div>
-
-                {card.medications.length > 0 && (
-                  <div className="mt-3">
-                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[#5B6B6A]">
-                      {card.labels.medications}
-                    </p>
-                    <ul className="mt-1 space-y-1">
-                      {card.medications.map((m, i) => (
-                        <li key={i} className="text-[15px]">
-                          <span className="font-medium">{m.genericName}</span>
-                          {m.dose ? ` — ${m.dose}` : ""}
-                          {m.frequency ? ` · ${m.frequency}` : ""}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                <div className="mt-3">
-                  <p className="text-[11px] font-semibold uppercase tracking-wide text-[#5B6B6A]">
-                    {card.labels.allergies}
-                  </p>
-                  <p className="mt-0.5 text-[15px]">{card.allergiesNote}</p>
-                </div>
-
-                {card.emergencyPhrases.length > 0 && (
-                  <div className="mt-3">
-                    <p className="text-[11px] font-semibold uppercase tracking-wide text-[#5B6B6A]">
-                      {card.labels.emergency}
-                    </p>
-                    <ul className="mt-1 space-y-1">
-                      {card.emergencyPhrases.map((p, i) => (
-                        <li key={i} className="text-[15px]">
-                          {p}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                <p className="mt-4 border-t border-[#E2E8E7] pt-3 text-xs text-[#9AA8A7]">
-                  {card.labels.disclaimer}
-                </p>
-              </div>
-            )}
-          </section>
-
-          {/* diagnosis */}
-          <section className="rounded-2xl border border-[#E2E8E7] bg-white p-6">
-            <Eyebrow>What&rsquo;s going on</Eyebrow>
-            <p className="mt-2 text-[15px] leading-relaxed">{view.diagnosis.summary}</p>
-          </section>
-
-          {/* WARNING SIGNS — loudest block, placed high for safety */}
-          {view.warning_signs.length > 0 && (
-            <section className="rounded-2xl border-2 border-[#F0B4B4] bg-[#FDF0F0] p-6">
-              <div className="flex items-center gap-2">
-                <span
-                  className="flex h-6 w-6 items-center justify-center rounded-full bg-[#B91C1C] text-sm font-bold text-white"
-                  aria-hidden
-                >
-                  !
-                </span>
-                <h2 className="text-base font-semibold text-[#B91C1C]">
-                  Get help right away if&hellip;
-                </h2>
-              </div>
-              <ul className="mt-3 space-y-2">
-                {view.warning_signs.map((w, i) => (
-                  <li key={i} className="flex gap-2 text-[15px] leading-relaxed text-[#7F1D1D]">
-                    <span aria-hidden className="mt-1 text-[#B91C1C]">
-                      &#9656;
-                    </span>
-                    <span>{w}</span>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-
-          {/* medications */}
-          <section className="rounded-2xl border border-[#E2E8E7] bg-white p-6">
-            <Eyebrow>Your medicines</Eyebrow>
-            {view.medications.length === 0 ? (
-              <p className="mt-2 text-sm text-[#5B6B6A]">
-                No medicines were listed on this document.
-              </p>
-            ) : (
-              <div className="mt-3 space-y-3">
-                {view.medications.map((m, i) => (
-                  <div key={i} className="rounded-xl border border-[#E2E8E7] p-4">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[15px] font-semibold">{m.name}</span>
-                      {m.verified ? (
-                        <span className="rounded-full bg-[#E7F3EC] px-2 py-0.5 text-[11px] font-medium text-[#15803D]">
-                          &#10003; Verified drug
-                        </span>
-                      ) : (
-                        <span className="rounded-full bg-[#FBF1E4] px-2 py-0.5 text-[11px] font-medium text-[#B45309]">
-                          Unverified — ask your pharmacist
-                        </span>
-                      )}
-                    </div>
-                    <p className="mt-1 text-sm text-[#16302E]">
-                      <span className="font-medium">{m.dose}</span>
-                      {m.dose && m.frequency ? " · " : ""}
-                      {m.frequency}
-                    </p>
-                    {m.purpose && (
-                      <p className="mt-1.5 text-sm leading-relaxed text-[#5B6B6A]">{m.purpose}</p>
-                    )}
-                    {m.matchedName && (
-                      <p className="mt-1 text-xs text-[#9AA8A7]">Matched to: {m.matchedName}</p>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          {/* interactive medication timeline */}
-          <MedicationTimeline medications={view.medications} />
-
-          {/* follow-ups */}
-          {view.follow_ups.length > 0 && (
-            <section className="rounded-2xl border border-[#E2E8E7] bg-white p-6">
-              <Eyebrow>Appointments to keep</Eyebrow>
-              <div className="mt-3 space-y-3">
-                {view.follow_ups.map((f, i) => (
-                  <div key={i} className="rounded-xl border border-[#F0DFC4] bg-[#FDF8F0] p-4">
-                    <p className="text-[15px] font-semibold text-[#8A5A12]">{f.with}</p>
-                    <p className="mt-0.5 text-sm font-medium text-[#B45309]">{f.when}</p>
-                    {f.reason && (
-                      <p className="mt-1.5 text-sm leading-relaxed text-[#5B6B6A]">{f.reason}</p>
-                    )}
-                    <div className="mt-3">
-                      <button
-                        type="button"
-                        onClick={() => setCalMenu(calMenu === i ? null : i)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#B45309] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#96450A]"
-                      >
-                        + Add to calendar
-                      </button>
-
-                      {calMenu === i && (
-                        <div className="mt-2 max-w-xs rounded-lg border border-[#E2E8E7] bg-white p-1.5 shadow-sm">
-                          <a
-                            href={googleCalUrl(f)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            onClick={() => setCalMenu(null)}
-                            className="block rounded-md px-3 py-2 hover:bg-[#F1F6F5]"
-                          >
-                            <span className="text-sm font-medium">Google Calendar</span>
-                            <span className="block text-xs text-[#5B6B6A]">
-                              Opens in your browser. Best on Windows.
-                            </span>
-                          </a>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              downloadFollowUpICS(f);
-                              setCalMenu(null);
-                            }}
-                            className="mt-0.5 block w-full rounded-md px-3 py-2 text-left hover:bg-[#F1F6F5]"
-                          >
-                            <span className="text-sm font-medium">Apple Calendar or Outlook</span>
-                            <span className="block text-xs text-[#5B6B6A]">
-                              Downloads a calendar file (.ics).
-                            </span>
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
-
-          {/* activity restrictions — check off */}
-          {view.activity_restrictions.length > 0 && (
-            <section className="rounded-2xl border border-[#E2E8E7] bg-white p-6">
-              <Eyebrow>While you heal</Eyebrow>
-              <ul className="mt-3 space-y-2">
-                {view.activity_restrictions.map((r, i) => {
-                  const checked = done.has(i);
-                  return (
-                    <li key={i}>
-                      <button
-                        type="button"
-                        onClick={() => toggleDone(i)}
-                        className="flex w-full items-start gap-3 rounded-lg p-2 text-left hover:bg-[#F1F6F5]"
-                      >
-                        <span
-                          className={`mt-0.5 flex h-5 w-5 flex-none items-center justify-center rounded-md border text-xs ${
-                            checked
-                              ? "border-[#0F766E] bg-[#0F766E] text-white"
-                              : "border-[#C4D2D0] bg-white text-transparent"
-                          }`}
-                          aria-hidden
-                        >
-                          &#10003;
-                        </span>
-                        <span
-                          className={`text-[15px] leading-relaxed ${
-                            checked ? "text-[#9AA8A7] line-through" : "text-[#16302E]"
-                          }`}
-                        >
-                          {r}
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          )}
-
-          <p className="px-1 pb-4 text-xs leading-relaxed text-[#5B6B6A]">
+      {/* footer */}
+      <footer className="border-t border-[#E2E8E7] bg-[#F5F7F7]/85 backdrop-blur-sm">
+        <div className="mx-auto max-w-7xl px-6 py-10 text-center sm:px-8 lg:px-10">
+          <p className="text-sm font-semibold text-[#16302E]">Discharge Decoder</p>
+          <p className="mx-auto mt-2 max-w-xl text-xs leading-relaxed text-[#9AA8A7]">
             This is not medical advice. Always confirm with your healthcare provider. If it feels
             like an emergency, call your local emergency number.
           </p>
         </div>
-      </div>
+      </footer>
     </main>
   );
 }

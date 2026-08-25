@@ -1,16 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-
-type Medication = {
-  name: string;
-  dose: string;
-  frequency: string;
-  purpose: string;
-  verified: boolean;
-  rxcui: string | null;
-  matchedName?: string;
-};
+import type { Medication } from "@/types/care-plan";
 
 type ScheduledDose = {
   key: string;

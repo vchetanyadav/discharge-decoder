@@ -8,26 +8,9 @@
 // rxcui, verified flags. Those must stay byte-for-byte exact for safety.
 
 import Anthropic from "@anthropic-ai/sdk";
+import type { CarePlanCore } from "@/types/care-plan";
 
 const anthropic = new Anthropic();
-
-type Medication = {
-  name: string;
-  dose: string;
-  frequency: string;
-  purpose: string;
-  verified: boolean;
-  rxcui: string | null;
-  matchedName?: string;
-};
-
-type CarePlan = {
-  diagnosis: { summary: string; original_text: string };
-  medications: Medication[];
-  follow_ups: Array<{ with: string; when: string; reason: string }>;
-  activity_restrictions: string[];
-  warning_signs: string[];
-};
 
 // The simplifier only rewrites free-text fields. We send Claude just those,
 // get simplified versions back, then merge them onto the original plan so the
@@ -84,9 +67,9 @@ Rules:
 }
 
 export async function simplifyPlan(
-  plan: CarePlan,
+  plan: CarePlanCore,
   level: ReadingLevel = "balanced"
-): Promise<CarePlan> {
+): Promise<CarePlanCore> {
   // Assemble just the text we want simplified, preserving order.
   const payload = {
     diagnosis_summary: plan.diagnosis.summary,

@@ -3,6 +3,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { groundMedications } from "@/lib/rxnorm";
 import { simplifyPlan } from "@/lib/simplify";
 import { fleschKincaidGrade, planToText } from "@/lib/readability";
+import type { CarePlanCore } from "@/types/care-plan";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -167,8 +168,11 @@ export async function POST(req: NextRequest) {
     }
 
     const extracted = toolUse.input as {
+      diagnosis: { summary: string; original_text: string };
       medications: Array<{ name: string; dose: string; frequency: string; purpose: string }>;
-      [key: string]: unknown;
+      follow_ups: Array<{ with: string; when: string; reason: string }>;
+      activity_restrictions: string[];
+      warning_signs: string[];
     };
 
     // Re-attach the fields we compute downstream, so the shape stays identical
@@ -176,7 +180,7 @@ export async function POST(req: NextRequest) {
     const groundedMeds = await groundMedications(extracted.medications);
 
     // Build the grounded plan (original wording, verified meds).
-    const groundedPlan = {
+    const groundedPlan: CarePlanCore = {
       diagnosis: extracted.diagnosis,
       medications: groundedMeds,
       follow_ups: extracted.follow_ups,

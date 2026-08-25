@@ -11,27 +11,9 @@
 // frequencies, dates, and phone numbers are preserved exactly and merged back.
 
 import Anthropic from "@anthropic-ai/sdk";
+import type { CarePlan } from "@/types/care-plan";
 
 const anthropic = new Anthropic();
-
-type Medication = {
-  name: string;
-  dose: string;
-  frequency: string;
-  purpose: string;
-  verified: boolean;
-  rxcui: string | null;
-  matchedName?: string;
-};
-
-type CarePlan = {
-  diagnosis: { summary: string; original_text: string };
-  medications: Medication[];
-  follow_ups: Array<{ with: string; when: string; reason: string }>;
-  activity_restrictions: string[];
-  warning_signs: string[];
-  reading_level: { original_grade: number | null; simplified_grade: number | null };
-};
 
 export type SafetyFlag = {
   field: string; // human-readable location, e.g. "Warning sign 2"
